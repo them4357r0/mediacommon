@@ -86,6 +86,42 @@ type ptsInterceptor struct {
 	// publisher that only sends sections could grow them without bound: they are capped.
 	sectionBytes    int
 	droppedSections uint64
+
+	// continuity of the PIDs that have been registered with watchContinuity.
+	continuity map[uint16]*continuityState
+}
+
+// continuityState tells whether packets have been lost around the last two PES packets of a PID.
+type continuityState struct {
+	started bool
+	cc      byte
+	lost    bool    // since the last payload unit start
+	history [2]bool // at the last two payload unit starts
+}
+
+func (s *continuityState) push(p []byte) {
+	hasPayload := p[3]&0x10 != 0
+	discontinuity := p[3]&0x20 != 0 && p[4] > 0 && p[5]&0x80 != 0
+	cc := p[3] & 0x0F
+
+	if discontinuity || p[1]&0x80 != 0 { // transport_error_indicator
+		s.lost = true
+	}
+
+	if !hasPayload {
+		return
+	}
+
+	if s.started && cc != s.cc && cc != (s.cc+1)&0x0F {
+		s.lost = true
+	}
+	s.started = true
+	s.cc = cc
+
+	if p[1]&0x40 != 0 {
+		s.history = [2]bool{s.history[1], s.lost}
+		s.lost = false
+	}
 }
 
 const (
@@ -122,6 +158,10 @@ func (r *ptsInterceptor) capturePacket(p []byte) {
 		}
 	}
 
+	if st, ok := r.continuity[pid]; ok {
+		st.push(p)
+	}
+
 	if asm, ok := r.sectionAsms[pid]; ok {
 		for _, sec := range asm.push(p) {
 			if len(sec) < minSectionSize ||
@@ -152,7 +192,7 @@ func (r *ptsInterceptor) Read(p []byte) (int, error) {
 	}
 
 	if p[0] == syncByte {
-		if r.capturePSI || len(r.sectionAsms) != 0 {
+		if r.capturePSI || len(r.sectionAsms) != 0 || len(r.continuity) != 0 {
 			r.capturePacket(p)
 		}
 
@@ -237,6 +277,20 @@ func (d *robustDemuxer) enablePSICapture() {
 	d.ptsInterceptor.capturePSI = true
 	d.ptsInterceptor.pmtAsms = make(map[uint16]*sectionAssembler)
 	d.ptsInterceptor.rawPMTs = make(map[uint16][]byte)
+}
+
+// watchContinuity makes the demuxer track packet losses of a PID.
+func (d *robustDemuxer) watchContinuity(pid uint16) {
+	if d.ptsInterceptor.continuity == nil {
+		d.ptsInterceptor.continuity = make(map[uint16]*continuityState)
+	}
+	d.ptsInterceptor.continuity[pid] = &continuityState{}
+}
+
+// lossNear tells whether packets of a PID have been lost in or before one of its last two PES packets.
+func (d *robustDemuxer) lossNear(pid uint16) bool {
+	st, ok := d.ptsInterceptor.continuity[pid]
+	return ok && (st.lost || st.history[0] || st.history[1])
 }
 
 // captureSections makes the demuxer return the sections that are carried by the given PIDs.

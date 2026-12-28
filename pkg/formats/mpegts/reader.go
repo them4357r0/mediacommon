@@ -1,6 +1,8 @@
 package mpegts
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 
@@ -216,7 +218,11 @@ type Reader struct {
 	dem           *robustDemuxer
 	onDecodeError ReaderOnDecodeErrorFunc
 	onData        map[uint16]func(int64, int64, []byte) error
+	pairers       map[uint16]*fieldPairer
+	programSig    []byte
 }
+
+var errPTSMissing = errors.New("PTS is missing")
 
 // Initialize initializes a Reader.
 func (r *Reader) Initialize() error {
@@ -288,6 +294,14 @@ func (r *Reader) Initialize() error {
 
 	r.onDecodeError = func(_ error) {}
 	r.onData = make(map[uint16]func(int64, int64, []byte) error)
+
+	r.pairers = make(map[uint16]*fieldPairer)
+	for _, track := range tracks {
+		if p := newFieldPairer(track.Codec); p != nil {
+			r.pairers[track.PID] = p
+			r.dem.watchContinuity(track.PID)
+		}
+	}
 
 	return nil
 }
@@ -661,6 +675,18 @@ func (r *Reader) OnDataDVBSubtitle(track *Track, cb ReaderOnDataDVBSubtitleFunc)
 func (r *Reader) Read() error {
 	data, err := r.dem.nextData()
 	if err != nil {
+		if err2 := r.flushHeld(); err2 != nil {
+			return err2
+		}
+		return err
+	}
+
+	// held fields do not survive a change of the program
+	if data.PMT != nil && r.programChanged(data.PMT) {
+		err = r.flushHeld()
+		for pid, p := range r.pairers {
+			r.pairers[pid] = &fieldPairer{mpeg2: p.mpeg2}
+		}
 		return err
 	}
 
@@ -702,7 +728,11 @@ func (r *Reader) Read() error {
 		if data.PES.Header.OptionalHeader == nil ||
 			data.PES.Header.OptionalHeader.PTSDTSIndicator == astits.PTSDTSIndicatorNoPTSOrDTS ||
 			data.PES.Header.OptionalHeader.PTSDTSIndicator == astits.PTSDTSIndicatorIsForbidden {
-			r.onDecodeError(fmt.Errorf("PTS is missing"))
+			if pairer := r.pairers[data.PID]; pairer != nil {
+				return r.secondField(pairer, data.PID, data.PES)
+			}
+
+			r.onDecodeError(errPTSMissing)
 			return nil
 		}
 
@@ -715,12 +745,23 @@ func (r *Reader) Read() error {
 		}
 	}
 
-	onData, ok := r.onData[data.PID]
-	if !ok {
-		return nil
+	u := &videoUnit{pts: pts, dts: dts, streamID: data.PES.Header.StreamID, data: data.PES.Data}
+
+	if pairer := r.pairers[data.PID]; pairer != nil {
+		return r.videoPES(pairer, data.PID, u)
 	}
 
-	r.lastStreamID = data.PES.Header.StreamID
+	return r.deliver(data.PID, u)
+}
 
-	return onData(pts, dts, data.PES.Data)
+func (r *Reader) programChanged(pmt *astits.PMTData) bool {
+	var sig []byte
+	for _, es := range pmt.ElementaryStreams {
+		sig = append(sig, byte(es.ElementaryPID>>8), byte(es.ElementaryPID), byte(es.StreamType))
+	}
+
+	changed := r.programSig != nil && !bytes.Equal(sig, r.programSig)
+	r.programSig = sig
+
+	return changed
 }

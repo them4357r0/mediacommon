@@ -37,6 +37,9 @@ type ReaderOnDataMPEG4VideoFunc func(pts int64, frame []byte) error
 // ReaderOnDataMPEG1VideoFunc is the prototype of the callback passed to OnDataMPEG1Video.
 type ReaderOnDataMPEG1VideoFunc func(pts int64, frame []byte) error
 
+// ReaderOnDataMPEG1VideoDTSFunc is the prototype of the callback passed to OnDataMPEG1Video2.
+type ReaderOnDataMPEG1VideoDTSFunc func(pts int64, dts int64, frame []byte) error
+
 // ReaderOnDataOpusFunc is the prototype of the callback passed to OnDataOpus.
 type ReaderOnDataOpusFunc func(pts int64, packets [][]byte) error
 
@@ -417,6 +420,19 @@ func (r *Reader) OnDataMPEG1Video(track *Track, cb ReaderOnDataMPEG1VideoFunc) {
 		}
 
 		return cb(pts, data)
+	}
+}
+
+// OnDataMPEG1Video2 is like OnDataMPEG1Video but also returns the DTS of the PES packet
+// (equal to the PTS when the packet has no DTS).
+func (r *Reader) OnDataMPEG1Video2(track *Track, cb ReaderOnDataMPEG1VideoDTSFunc) {
+	r.onData[track.PID] = func(pts int64, dts int64, data []byte) error {
+		if len(data) == 0 {
+			r.onDecodeError(fmt.Errorf("empty frame"))
+			return nil
+		}
+
+		return cb(pts, dts, data)
 	}
 }
 

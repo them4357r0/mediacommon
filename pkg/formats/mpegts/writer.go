@@ -232,6 +232,19 @@ func (w *Writer) WriteMPEG1Video(
 	return w.writeVideo(track, pts, pts, randomAccess, frame)
 }
 
+// WriteMPEG1Video2 is like WriteMPEG1Video but also writes a DTS,
+// needed by streams with B-frames.
+func (w *Writer) WriteMPEG1Video2(
+	track *Track,
+	pts int64,
+	dts int64,
+	frame []byte,
+) error {
+	randomAccess := bytes.Contains(frame, []byte{0, 0, 1, 0xB8})
+
+	return w.writeVideo(track, pts, dts, randomAccess, frame)
+}
+
 // WriteOpus writes Opus packets.
 func (w *Writer) WriteOpus(
 	track *Track,

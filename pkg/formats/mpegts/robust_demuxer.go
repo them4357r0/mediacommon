@@ -105,9 +105,10 @@ type ptsInterceptor struct {
 	sectionBytes    int
 	droppedSections uint64
 
-	// packets held by astits, by PID.
+	// packets held by astits, by PID, and the error to return once a limit is exceeded.
 	pending     map[uint16]pendingUnit
 	pendingSize int
+	pendingErr  error
 
 	// continuity of the PIDs that have been registered with watchContinuity.
 	continuity map[uint16]*continuityState
@@ -203,17 +204,19 @@ func (r *ptsInterceptor) capturePacket(p []byte) {
 	}
 }
 
-// hold accounts for a packet that astits is going to store. It follows the rules that astits uses to
-// add packets to a PID and to discard the ones that are already there.
-func (r *ptsInterceptor) hold(p []byte) error {
+// hold accounts for a packet that astits is going to store. It is called from the packet skipper of
+// astits, that receives the packets whose header and adaptation field have been parsed, and therefore
+// not the ones that astits discards with an error. It follows the rules that astits uses to add
+// packets to a PID and to discard the ones that are already there.
+func (r *ptsInterceptor) hold(p *astits.Packet) error {
 	// packets with a transport error or without payload are not stored.
-	if p[1]&0x80 != 0 || p[3]&0x10 == 0 {
+	if p.Header.TransportErrorIndicator || !p.Header.HasPayload {
 		return nil
 	}
 
-	pid := uint16(p[1]&0x1F)<<8 | uint16(p[2])
-	cc := p[3] & 0x0F
-	discontinuity := p[3]&0x20 != 0 && p[4] > 0 && p[5]&0x80 != 0
+	pid := p.Header.PID
+	cc := p.Header.ContinuityCounter
+	discontinuity := p.Header.HasAdaptationField && p.AdaptationField.DiscontinuityIndicator
 	u := r.pending[pid]
 	prevSize := u.size
 
@@ -227,10 +230,9 @@ func (r *ptsInterceptor) hold(p []byte) error {
 		}
 	}
 
-	if p[1]&0x40 != 0 { // payload_unit_start_indicator
+	if p.Header.PayloadUnitStartIndicator {
 		u.size = 0
 	}
-
 	u.size += packetSize
 	u.cc = cc
 	r.pendingSize += u.size - prevSize
@@ -256,6 +258,10 @@ func (r *ptsInterceptor) Read(p []byte) (int, error) {
 		return 0, fmt.Errorf("unsupported")
 	}
 
+	if r.pendingErr != nil {
+		return 0, &wrappedError{w: r.pendingErr}
+	}
+
 	for {
 		_, err := io.ReadFull(r.R, p)
 		if err != nil {
@@ -269,11 +275,6 @@ func (r *ptsInterceptor) Read(p []byte) (int, error) {
 	}
 
 	if p[0] == syncByte {
-		err := r.hold(p)
-		if err != nil {
-			return 0, &wrappedError{w: err}
-		}
-
 		if r.capturePSI || len(r.sectionAsms) != 0 || len(r.continuity) != 0 {
 			r.capturePacket(p)
 		}
@@ -351,6 +352,12 @@ func (d *robustDemuxer) initialize() {
 		context.Background(),
 		d.ptsInterceptor,
 		astits.DemuxerOptPacketSize(packetSize),
+		astits.DemuxerOptPacketSkipper(func(p *astits.Packet) bool {
+			if err := d.ptsInterceptor.hold(p); err != nil {
+				d.ptsInterceptor.pendingErr = err
+			}
+			return false
+		}),
 	)
 }
 

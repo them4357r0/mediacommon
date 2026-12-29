@@ -1,0 +1,111 @@
+package mpegts
+
+import (
+	"math/rand/v2"
+	"reflect"
+	"testing"
+	"unsafe"
+
+	"github.com/stretchr/testify/require"
+)
+
+func privateField(v reflect.Value, name string) reflect.Value {
+	f := v.FieldByName(name)
+	return reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem()
+}
+
+// heldByAstits returns the size of the packets that astits is holding, by PID.
+func heldByAstits(d *robustDemuxer) map[uint16]int {
+	pool := privateField(reflect.ValueOf(d.dem).Elem(), "packetPool").Elem()
+	ret := make(map[uint16]int)
+	for it := privateField(pool, "b").MapRange(); it.Next(); {
+		if n := privateField(it.Value().Elem(), "q").Len(); n != 0 {
+			ret[uint16(it.Key().Uint())] = n * packetSize
+		}
+	}
+	return ret
+}
+
+// setRejectedAF writes an adaptation field that astits cannot parse.
+func setRejectedAF(p []byte) {
+	p[3] |= 0x20
+	p[4], p[5], p[6] = 100, 0x02, 0xff
+}
+
+func TestRobustDemuxerPendingLimitRejectedPackets(t *testing.T) {
+	perPID := maxPendingPIDBytes / packetSize
+
+	cc := 0
+	g := &generatedPackets{max: 10 * perPID, fill: func(i int, p []byte) {
+		if i%(perPID/2) == perPID/2-1 {
+			setHeader(p, 256, true, cc)
+			setRejectedAF(p)
+			return
+		}
+		setHeader(p, 256, false, cc)
+		cc++
+	}}
+	require.EqualError(t, drain(g), "unfinished data of PID 256 exceeds 16777216 bytes")
+	require.LessOrEqual(t, g.n, perPID+10)
+}
+
+// none of the generated units can be completed, therefore the count must be equal to what astits holds.
+func TestRobustDemuxerPendingMatchesAstits(t *testing.T) {
+	for seed := range uint64(50) {
+		rnd := rand.New(rand.NewPCG(seed, 0)) //nolint:gosec
+		ccs := make(map[int]int)
+		d := &robustDemuxer{}
+
+		check := func() {
+			counted := make(map[uint16]int)
+			total := 0
+			for pid, u := range d.ptsInterceptor.pending {
+				if u.size != 0 {
+					counted[pid] = u.size
+					total += u.size
+				}
+			}
+			require.Equal(t, heldByAstits(d), counted, "seed %d", seed)
+			require.Equal(t, total, d.ptsInterceptor.pendingSize, "seed %d", seed)
+		}
+
+		d.R = &generatedPackets{max: 2000, fill: func(_ int, p []byte) {
+			check()
+
+			pid := 256 + rnd.IntN(3)
+			switch rnd.IntN(10) {
+			case 0: // duplicate
+			case 1: // loss
+				ccs[pid] += 2 + rnd.IntN(10)
+			default:
+				ccs[pid]++
+			}
+			setHeader(p, pid, rnd.IntN(20) == 0, ccs[pid])
+
+			switch rnd.IntN(12) {
+			case 0: // transport error
+				p[1] |= 0x80
+			case 1: // adaptation field only
+				p[3] = p[3]&^0x10 | 0x20
+				p[4] = packetSize - 5
+			case 2: // discontinuity indicator
+				p[3] |= 0x20
+				p[4], p[5] = 1, 0x80
+			case 3: // adaptation field without flags
+				p[3] |= 0x20
+			case 4:
+				setRejectedAF(p)
+			case 5: // invalid sync byte
+				p[0] = 0
+			}
+		}}
+		d.initialize()
+
+		for {
+			_, err := d.nextData()
+			if err != nil {
+				break
+			}
+		}
+	}
+}

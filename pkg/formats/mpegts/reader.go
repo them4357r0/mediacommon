@@ -69,6 +69,18 @@ type ReaderOnDataDVBSubtitleFunc func(pts int64, data []byte) error
 // ReaderOnDataOpaqueFunc is the prototype of the callback passed to OnDataOpaque.
 type ReaderOnDataOpaqueFunc func(pts int64, streamID uint8, data []byte) error
 
+// An audio access unit, frame or packet is split into a value of tens of bytes, therefore a PES packet
+// filled with very small ones needs much more memory than its size. Only video PES packets can be larger
+// than the maximum value of PES_packet_length.
+const maxAudioPESDataSize = 0xFFFF
+
+func checkAudioPESData(data []byte) error {
+	if len(data) > maxAudioPESDataSize {
+		return fmt.Errorf("audio PES data size (%d) is too big, maximum is %d", len(data), maxAudioPESDataSize)
+	}
+	return nil
+}
+
 func findPMT(dem *robustDemuxer) (*astits.PMTData, error) {
 	pmt, _, err := findPMTWithPID(dem)
 	return pmt, err
@@ -463,6 +475,11 @@ func (r *Reader) OnDataOpus(track *Track, cb ReaderOnDataOpusFunc) {
 			return nil
 		}
 
+		if err := checkAudioPESData(data); err != nil {
+			r.onDecodeError(err)
+			return nil
+		}
+
 		pos := 0
 		var packets [][]byte
 
@@ -494,6 +511,11 @@ func (r *Reader) OnDataMPEG4Audio(track *Track, cb ReaderOnDataMPEG4AudioFunc) {
 			return nil
 		}
 
+		if err := checkAudioPESData(data); err != nil {
+			r.onDecodeError(err)
+			return nil
+		}
+
 		var pkts mpeg4audio.ADTSPackets
 		err := pkts.Unmarshal(data)
 		if err != nil {
@@ -515,6 +537,11 @@ func (r *Reader) OnDataMPEG4AudioLATM(track *Track, cb ReaderOnDataMPEG4AudioLAT
 	r.onData[track.PID] = func(pts int64, dts int64, data []byte) error {
 		if pts != dts {
 			r.onDecodeError(fmt.Errorf("PTS is not equal to DTS"))
+			return nil
+		}
+
+		if err := checkAudioPESData(data); err != nil {
+			r.onDecodeError(err)
 			return nil
 		}
 

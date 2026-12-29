@@ -37,8 +37,17 @@ func (a *AnnexB) Unmarshal(buf []byte) error {
 		end   int
 	}
 
+	// positions are not collected beyond the maximum number of NALUs, that are only counted.
 	positions := make([]naluPos, 0, 8)
+	count := 0
 	auSize := 0
+
+	add := func(p naluPos) {
+		if count < MaxNALUsPerAccessUnit {
+			positions = append(positions, p)
+		}
+		count++
+	}
 
 	for pos < len(buf) {
 		i := bytes.Index(buf[pos:], []byte{0x00, 0x00, 0x01})
@@ -49,7 +58,7 @@ func (a *AnnexB) Unmarshal(buf []byte) error {
 				if (auSize + remaining) > MaxAccessUnitSize {
 					return fmt.Errorf("access unit size (%d) is too big, maximum is %d", auSize+remaining, MaxAccessUnitSize)
 				}
-				positions = append(positions, naluPos{start: pos, end: len(buf)})
+				add(naluPos{start: pos, end: len(buf)})
 			}
 			break
 		}
@@ -67,19 +76,19 @@ func (a *AnnexB) Unmarshal(buf []byte) error {
 			if auSize > MaxAccessUnitSize {
 				return fmt.Errorf("access unit size (%d) is too big, maximum is %d", auSize, MaxAccessUnitSize)
 			}
-			positions = append(positions, naluPos{start: pos, end: naluEnd})
+			add(naluPos{start: pos, end: naluEnd})
 		}
 
 		pos += i + 3
 	}
 
-	if len(positions) == 0 {
+	if count == 0 {
 		return ErrAnnexBNoNALUs
 	}
 
-	if len(positions) > MaxNALUsPerAccessUnit {
+	if count > MaxNALUsPerAccessUnit {
 		return fmt.Errorf("NALU count (%d) exceeds maximum allowed (%d)",
-			len(positions), MaxNALUsPerAccessUnit)
+			count, MaxNALUsPerAccessUnit)
 	}
 
 	*a = make([][]byte, len(positions))

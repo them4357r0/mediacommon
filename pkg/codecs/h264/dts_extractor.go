@@ -9,6 +9,8 @@ import (
 
 const (
 	maxReorderedFrames = 10
+	// parameter sets above this size are ignored. Real ones are shorter than 1 KiB.
+	maxParameterSetSize = 16 * 1024
 	/*
 		(max_size(first_mb_in_slice) + max_size(slice_type) + max_size(pic_parameter_set_id) +
 		max_size(frame_num) + max_size(pic_order_cnt_lsb)) * 4 / 3 =
@@ -111,13 +113,14 @@ outer:
 
 		switch typ {
 		case NALUTypeSPS:
-			if !bytes.Equal(d.sps, nalu) {
+			if len(nalu) <= maxParameterSetSize && !bytes.Equal(d.sps, nalu) {
 				var spsp SPS
 				err := spsp.Unmarshal(nalu)
 				if err != nil {
 					return 0, false, fmt.Errorf("invalid SPS: %w", err)
 				}
-				d.sps = nalu
+				// a copy, in order not to keep the whole access unit in memory
+				d.sps = bytes.Clone(nalu)
 				d.spsp = &spsp
 
 				// reset state

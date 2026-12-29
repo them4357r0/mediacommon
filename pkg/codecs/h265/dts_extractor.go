@@ -127,6 +127,9 @@ func getPTSDTSDiff(buf []byte, sps *SPS, pps *PPS) (int, error) {
 	}
 }
 
+// parameter sets above this size are ignored. Real ones are shorter than 1 KiB.
+const maxParameterSetSize = 16 * 1024
+
 // DTSExtractor computes DTS from PTS.
 type DTSExtractor struct {
 	sps             []byte
@@ -162,7 +165,7 @@ outer:
 
 		switch typ {
 		case NALUType_SPS_NUT:
-			if !bytes.Equal(d.sps, nalu) {
+			if len(nalu) <= maxParameterSetSize && !bytes.Equal(d.sps, nalu) {
 				var spsp SPS
 				err := spsp.Unmarshal(nalu)
 				if err != nil {
@@ -170,7 +173,8 @@ outer:
 				}
 
 				d.spsp = &spsp
-				d.sps = nalu
+				// a copy, in order not to keep the whole access unit in memory
+				d.sps = bytes.Clone(nalu)
 
 				// reset state
 				d.randomReceived = false
@@ -183,7 +187,7 @@ outer:
 			}
 
 		case NALUType_PPS_NUT:
-			if !bytes.Equal(d.pps, nalu) {
+			if len(nalu) <= maxParameterSetSize && !bytes.Equal(d.pps, nalu) {
 				var ppsp PPS
 				err := ppsp.Unmarshal(nalu)
 				if err != nil {
@@ -191,7 +195,7 @@ outer:
 				}
 
 				d.ppsp = &ppsp
-				d.pps = nalu
+				d.pps = bytes.Clone(nalu)
 			}
 
 		case NALUType_IDR_W_RADL, NALUType_IDR_N_LP:

@@ -21,3 +21,15 @@ func TestAnnexBUnmarshalTinyNALUsAllocation(t *testing.T) {
 	require.EqualError(t, err, "NALU count (1048576) exceeds maximum allowed (50)")
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64*1024))
 }
+
+func TestAnnexBUnmarshalMaxNALUs(t *testing.T) {
+	var buf []byte
+	for i := range MaxNALUsPerAccessUnit {
+		buf = append(buf, 0, 0, 1, byte(i+1))
+	}
+
+	var au AnnexB
+	require.NoError(t, au.Unmarshal(buf))
+	require.Len(t, au, MaxNALUsPerAccessUnit)
+	require.Equal(t, []byte{MaxNALUsPerAccessUnit}, au[MaxNALUsPerAccessUnit-1])
+}

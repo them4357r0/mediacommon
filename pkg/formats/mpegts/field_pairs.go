@@ -24,6 +24,12 @@ const (
 	// size of the start of a slice header that contains field_pic_flag and bottom_field_flag.
 	sliceHeaderPrefix = 40
 	mpeg2FrameStruct  = 3
+
+	// total size of the first fields that can be held by all the tracks of a reader. A field is at
+	// most h264.MaxAccessUnitSize. Above this size, first fields are delivered without waiting.
+	maxHeldFieldsSize = 2 * h264.MaxAccessUnitSize
+	// SPS above this size are not cached and not used.
+	maxCachedSPSSize = 4096
 )
 
 type fieldPicture struct {
@@ -105,6 +111,12 @@ func (p *fieldPairer) h264Field(data []byte) *fieldPicture {
 }
 
 func (p *fieldPairer) parseSPS(nalu []byte) {
+	if len(nalu) > maxCachedSPSSize {
+		p.rawSPS = nil
+		p.sps = nil
+		return
+	}
+
 	if bytes.Equal(nalu, p.rawSPS) {
 		return
 	}
@@ -260,6 +272,17 @@ func (r *Reader) secondField(p *fieldPairer, pid uint16, pes *astits.PESData) er
 	return nil
 }
 
+// heldSize returns the size of the first fields that are being held.
+func (r *Reader) heldSize() int {
+	n := 0
+	for _, p := range r.pairers {
+		if p.held != nil {
+			n += len(p.held.data)
+		}
+	}
+	return n
+}
+
 // videoPES processes a video PES packet with PTS.
 func (r *Reader) videoPES(p *fieldPairer, pid uint16, u *videoUnit) error {
 	// the SPS is read also when fields are not held anymore, and only up to the first
@@ -280,7 +303,7 @@ func (r *Reader) videoPES(p *fieldPairer, pid uint16, u *videoUnit) error {
 		}
 	}
 
-	if u.field != nil && !p.secondsHavePTS {
+	if u.field != nil && !p.secondsHavePTS && r.heldSize()+len(u.data) <= maxHeldFieldsSize {
 		p.held = u
 		return nil
 	}

@@ -15,6 +15,10 @@ func HasSpace(buf []byte, pos int, n int) error {
 
 // ReadBits reads N bits.
 func ReadBits(buf []byte, pos *int, n int) (uint64, error) {
+	if n < 0 || n > 64 {
+		return 0, fmt.Errorf("invalid number of bits: %d", n)
+	}
+
 	err := HasSpace(buf, *pos, n)
 	if err != nil {
 		return 0, err
@@ -25,6 +29,11 @@ func ReadBits(buf []byte, pos *int, n int) (uint64, error) {
 
 // ReadBitsUnsafe reads N bits.
 func ReadBitsUnsafe(buf []byte, pos *int, n int) uint64 {
+	// pos can be at the end of buf, where there is nothing to index.
+	if n <= 0 {
+		return 0
+	}
+
 	res := 8 - (*pos & 0x07)
 	if n < res {
 		v := uint64((buf[*pos>>0x03] >> (res - n)) & (1<<n - 1))

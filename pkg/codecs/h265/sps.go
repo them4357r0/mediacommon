@@ -11,6 +11,8 @@ const (
 	maxNegativePics     = 255
 	maxPositivePics     = 255
 	maxShortTermRefPics = 64
+	// maximum value of log2_max_pic_order_cnt_lsb_minus4.
+	maxLog2MaxPicOrderCntLsbMinus4 = 12
 )
 
 var subWidthC = []uint32{
@@ -753,6 +755,10 @@ func (s *SPS) Unmarshal(buf []byte) error {
 	s.Log2MaxPicOrderCntLsbMinus4, err = bits.ReadGolombUnsigned(buf, &pos)
 	if err != nil {
 		return err
+	}
+
+	if s.Log2MaxPicOrderCntLsbMinus4 > maxLog2MaxPicOrderCntLsbMinus4 {
+		return fmt.Errorf("invalid log2_max_pic_order_cnt_lsb_minus4")
 	}
 
 	s.SubLayerOrderingInfoPresentFlag, err = bits.ReadFlag(buf, &pos)

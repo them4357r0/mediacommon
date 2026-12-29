@@ -8,6 +8,8 @@ import (
 
 const (
 	maxRefFrames = 255
+	// maximum value of log2_max_frame_num_minus4 and log2_max_pic_order_cnt_lsb_minus4.
+	maxLog2Minus4 = 12
 )
 
 func readScalingList(buf []byte, pos *int, size int) ([]int32, bool, error) {
@@ -578,6 +580,10 @@ func (s *SPS) Unmarshal(buf []byte) error {
 		return err
 	}
 
+	if s.Log2MaxFrameNumMinus4 > maxLog2Minus4 {
+		return fmt.Errorf("invalid log2_max_frame_num_minus4")
+	}
+
 	s.PicOrderCntType, err = bits.ReadGolombUnsigned(buf, &pos)
 	if err != nil {
 		return err
@@ -588,6 +594,10 @@ func (s *SPS) Unmarshal(buf []byte) error {
 		s.Log2MaxPicOrderCntLsbMinus4, err = bits.ReadGolombUnsigned(buf, &pos)
 		if err != nil {
 			return err
+		}
+
+		if s.Log2MaxPicOrderCntLsbMinus4 > maxLog2Minus4 {
+			return fmt.Errorf("invalid log2_max_pic_order_cnt_lsb_minus4")
 		}
 
 		s.DeltaPicOrderAlwaysZeroFlag = false

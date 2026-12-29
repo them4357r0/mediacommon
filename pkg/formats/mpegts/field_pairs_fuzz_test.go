@@ -1,0 +1,13 @@
+package mpegts
+
+import "testing"
+
+func FuzzFieldPairer(f *testing.F) {
+	f.Add([]byte{0, 0, 1, 0x67, 0x4d, 0x40, 0x1e, 0xec, 0xa0, 0x5a, 0x09, 0x32, 0, 0, 1, 0x65, 0x88, 0x84}, false)
+	f.Add([]byte{0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8, 0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3, 0x41, 0x80}, true)
+	f.Fuzz(func(_ *testing.T, data []byte, mpeg2 bool) {
+		p := &fieldPairer{mpeg2: mpeg2}
+		p.field(data)
+		trimAUD(data)
+	})
+}

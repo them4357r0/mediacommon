@@ -428,8 +428,9 @@ func (r *Reader) OnDataMPEG4Video(track *Track, cb ReaderOnDataMPEG4VideoFunc) {
 // OnDataMPEG1Video sets a callback that is called when data from an MPEG-1/2 Video track is received.
 func (r *Reader) OnDataMPEG1Video(track *Track, cb ReaderOnDataMPEG1VideoFunc) {
 	r.onData[track.PID] = func(pts int64, _ int64, data []byte) error {
-		if len(data) == 0 {
-			r.onDecodeError(fmt.Errorf("empty frame"))
+		err := validateMPEG1VideoFrame(data)
+		if err != nil {
+			r.onDecodeError(err)
 			return nil
 		}
 
@@ -441,8 +442,9 @@ func (r *Reader) OnDataMPEG1Video(track *Track, cb ReaderOnDataMPEG1VideoFunc) {
 // (equal to the PTS when the packet has no DTS).
 func (r *Reader) OnDataMPEG1Video2(track *Track, cb ReaderOnDataMPEG1VideoDTSFunc) {
 	r.onData[track.PID] = func(pts int64, dts int64, data []byte) error {
-		if len(data) == 0 {
-			r.onDecodeError(fmt.Errorf("empty frame"))
+		err := validateMPEG1VideoFrame(data)
+		if err != nil {
+			r.onDecodeError(err)
 			return nil
 		}
 
@@ -764,4 +766,24 @@ func (r *Reader) programChanged(pmt *astits.PMTData) bool {
 	r.programSig = sig
 
 	return changed
+}
+
+// validateMPEG1VideoFrame checks that the frame and every unit of it that begins with a start code
+// have at least 4 bytes, which is needed to read the unit type (RFC 2250 packetizers rely on it).
+func validateMPEG1VideoFrame(frame []byte) error {
+	if len(frame) == 0 {
+		return fmt.Errorf("empty frame")
+	}
+
+	for {
+		if len(frame) < 4 {
+			return fmt.Errorf("frame is too short")
+		}
+
+		end := bytes.Index(frame[4:], []byte{0, 0, 1})
+		if end < 0 {
+			return nil
+		}
+		frame = frame[4+end:]
+	}
 }

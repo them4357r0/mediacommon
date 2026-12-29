@@ -30,10 +30,25 @@ const (
 	maxPendingBytes    = 32 * 1024 * 1024
 )
 
+// astits keeps the packets of a PID in a slice. When packets have been lost, it empties the slice
+// without releasing its backing array, therefore the packets stay in memory until they are overwritten
+// or until the next payload unit start, that allocates a new array. The new array has the capacity of
+// the previous one, and each PID has its own.
+const (
+	// memory of a slot of the backing array, including the excess capacity left by append().
+	pendingSlotBytes = 2 * 8
+)
+
 // pendingUnit mirrors the packets that astits holds for a PID.
 type pendingUnit struct {
-	size int
-	cc   byte
+	size     int // size of the queued packets
+	retained int // size of the packets referenced by the backing array, queued or not
+	peak     int // maximum size of the queued packets, that sets the capacity of the array
+	cc       byte
+}
+
+func (u pendingUnit) memory() int {
+	return u.retained + u.peak/packetSize*pendingSlotBytes
 }
 
 // https://github.com/asticode/go-astits/blob/f593538dc04ea116394690b6cf3c916e16f0195f/data.go#L120
@@ -218,7 +233,7 @@ func (r *ptsInterceptor) hold(p *astits.Packet) error {
 	cc := p.Header.ContinuityCounter
 	discontinuity := p.Header.HasAdaptationField && p.AdaptationField.DiscontinuityIndicator
 	u := r.pending[pid]
-	prevSize := u.size
+	prevMemory := u.memory()
 
 	if u.size != 0 {
 		switch {
@@ -232,17 +247,22 @@ func (r *ptsInterceptor) hold(p *astits.Packet) error {
 
 	if p.Header.PayloadUnitStartIndicator {
 		u.size = 0
+		u.retained = 0
 	}
+
 	u.size += packetSize
+	// new packets overwrite the retained ones, they are not added to them.
+	u.retained = max(u.retained, u.size)
+	u.peak = max(u.peak, u.size)
 	u.cc = cc
-	r.pendingSize += u.size - prevSize
+	r.pendingSize += u.memory() - prevMemory
 
 	if r.pending == nil {
 		r.pending = make(map[uint16]pendingUnit)
 	}
 	r.pending[pid] = u
 
-	if u.size > maxPendingPIDBytes {
+	if u.retained > maxPendingPIDBytes {
 		return fmt.Errorf("unfinished data of PID %d exceeds %d bytes", pid, maxPendingPIDBytes)
 	}
 

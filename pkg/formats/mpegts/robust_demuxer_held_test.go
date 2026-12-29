@@ -3,6 +3,7 @@ package mpegts
 import (
 	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"testing"
 	"unsafe"
 
@@ -14,16 +15,27 @@ func privateField(v reflect.Value, name string) reflect.Value {
 	return reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem()
 }
 
-// heldByAstits returns the size of the packets that astits is holding, by PID.
-func heldByAstits(d *robustDemuxer) map[uint16]int {
+// retainedByAstits returns, by PID, the size of the packets referenced by the queues of astits,
+// including the ones beyond the queue length, and the total capacity of the queues.
+func retainedByAstits(d *robustDemuxer) (map[uint16]int, int) {
 	pool := privateField(reflect.ValueOf(d.dem).Elem(), "packetPool").Elem()
 	ret := make(map[uint16]int)
+	slots := 0
 	for it := privateField(pool, "b").MapRange(); it.Next(); {
-		if n := privateField(it.Value().Elem(), "q").Len(); n != 0 {
+		q := privateField(it.Value().Elem(), "q")
+		all := q.Slice(0, q.Cap())
+		n := 0
+		for i := range all.Len() {
+			if !all.Index(i).IsNil() {
+				n++
+			}
+		}
+		if n != 0 {
 			ret[uint16(it.Key().Uint())] = n * packetSize
 		}
+		slots += q.Cap()
 	}
-	return ret
+	return ret, slots
 }
 
 // setRejectedAF writes an adaptation field that astits cannot parse.
@@ -49,7 +61,8 @@ func TestRobustDemuxerPendingLimitRejectedPackets(t *testing.T) {
 	require.LessOrEqual(t, g.n, perPID+10)
 }
 
-// none of the generated units can be completed, therefore the count must be equal to what astits holds.
+// none of the generated units can be completed, therefore the count of each PID must be equal to
+// the packets that astits references.
 func TestRobustDemuxerPendingMatchesAstits(t *testing.T) {
 	for seed := range uint64(50) {
 		rnd := rand.New(rand.NewPCG(seed, 0)) //nolint:gosec
@@ -58,15 +71,18 @@ func TestRobustDemuxerPendingMatchesAstits(t *testing.T) {
 
 		check := func() {
 			counted := make(map[uint16]int)
-			total := 0
+			total, retained := 0, 0
 			for pid, u := range d.ptsInterceptor.pending {
-				if u.size != 0 {
-					counted[pid] = u.size
-					total += u.size
-				}
+				counted[pid] = u.retained
+				total += u.memory()
 			}
-			require.Equal(t, heldByAstits(d), counted, "seed %d", seed)
+			held, slots := retainedByAstits(d)
+			for _, v := range held {
+				retained += v
+			}
+			require.Equal(t, held, counted, "seed %d", seed)
 			require.Equal(t, total, d.ptsInterceptor.pendingSize, "seed %d", seed)
+			require.GreaterOrEqual(t, total, retained+slots*8, "seed %d", seed)
 		}
 
 		d.R = &generatedPackets{max: 2000, fill: func(_ int, p []byte) {
@@ -108,4 +124,44 @@ func TestRobustDemuxerPendingMatchesAstits(t *testing.T) {
 			}
 		}
 	}
+}
+
+// each PID fills its queue and then loses a packet, which empties the queue but releases nothing.
+func gapOnEveryPID(perPID int) func(int, []byte) {
+	return func(i int, p []byte) {
+		cc := i % perPID
+		if cc == perPID-1 {
+			cc += 5
+		}
+		setHeader(p, 256+i/perPID, false, cc)
+	}
+}
+
+func TestRobustDemuxerPendingLimitAfterLoss(t *testing.T) {
+	var before, m runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	peak := before.HeapAlloc
+
+	fill := gapOnEveryPID(5000)
+	g := &generatedPackets{max: 100 * 5000, fill: func(i int, p []byte) {
+		if i%10000 == 0 {
+			runtime.GC()
+			runtime.ReadMemStats(&m)
+			peak = max(peak, m.HeapAlloc)
+		}
+		fill(i, p)
+	}}
+
+	require.EqualError(t, drain(g), "unfinished data of all PIDs exceeds 33554432 bytes")
+	require.Less(t, peak-before.HeapAlloc, uint64(3*maxPendingBytes))
+}
+
+// the capacity of the queue survives a unit start, therefore it must be counted too.
+func TestRobustDemuxerPendingLimitCapacity(t *testing.T) {
+	const perPID = 60000
+	g := &generatedPackets{max: 100 * perPID, fill: func(i int, p []byte) {
+		setHeader(p, 256+i/perPID, i%perPID == perPID-1, i)
+	}}
+	require.EqualError(t, drain(g), "unfinished data of all PIDs exceeds 33554432 bytes")
 }

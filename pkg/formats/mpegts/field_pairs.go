@@ -25,8 +25,9 @@ const (
 	sliceHeaderPrefix = 40
 	mpeg2FrameStruct  = 3
 
-	// total size of the first fields that can be held by all the tracks of a reader. A field is at
-	// most h264.MaxAccessUnitSize. Above this size, first fields are delivered without waiting.
+	// total size of the first fields that can be held by all the tracks of a reader. A held field is
+	// the data of a whole PES packet, that can be larger than h264.MaxAccessUnitSize: first fields
+	// that do not fit are delivered without waiting.
 	maxHeldFieldsSize = 2 * h264.MaxAccessUnitSize
 	// SPS above this size are not cached and not used.
 	maxCachedSPSSize = 4096

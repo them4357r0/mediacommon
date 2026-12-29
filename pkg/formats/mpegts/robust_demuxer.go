@@ -132,10 +132,11 @@ type ptsInterceptor struct {
 	pendingSize int
 	pendingErr  error
 
-	// PIDs that astits parses as tables because a PAT declares them as PMT PIDs, and elementary PIDs
-	// declared by the PMTs.
-	pmtPIDs map[uint16]bool
-	esPIDs  map[uint16]bool
+	// PIDs that astits parses as tables because a PAT declares them as PMT PIDs, elementary PIDs
+	// declared by the PMTs that have been received, and PIDs of the tracks of the reader.
+	pmtPIDs   map[uint16]bool
+	esPIDs    map[uint16]bool
+	trackPIDs map[uint16]bool
 
 	// continuity of the PIDs that have been registered with watchContinuity.
 	continuity map[uint16]*continuityState
@@ -231,24 +232,38 @@ func (r *ptsInterceptor) capturePacket(p []byte) {
 	}
 }
 
-// unused tells whether a PID is one that astits parses as a DVB table even though no PMT declares it
-// as an elementary stream. The reader does not read those tables, therefore their packets are not given
-// to astits.
-func (r *ptsInterceptor) unused(pid uint16) bool {
+// skip tells whether a packet must not be given to astits. It concerns the PIDs that astits parses
+// as DVB tables as long as no PMT declares them as elementary streams. The reader does not read those
+// tables, therefore their packets are dropped, unless the PID is the one of a track: in this case
+// packets can precede the PMT, and they are kept up to the size limit of a table unit.
+func (r *ptsInterceptor) skip(p *astits.Packet) bool {
+	pid := p.Header.PID
+
 	// https://github.com/asticode/go-astits/blob/f593538dc04ea116394690b6cf3c916e16f0195f/data.go#L117
 	dvb := (pid >= 0x10 && pid <= 0x14) || (pid >= 0x1e && pid <= 0x1f)
-	return dvb && !r.esPIDs[pid] && !r.pmtPIDs[pid]
+	if !dvb || r.esPIDs[pid] || r.pmtPIDs[pid] {
+		return false
+	}
+
+	if !r.trackPIDs[pid] {
+		return true
+	}
+
+	return !p.Header.PayloadUnitStartIndicator && r.pending[pid].size >= maxPSIUnitBytes
 }
 
-func (r *ptsInterceptor) declareStream(pid uint16) {
-	if r.esPIDs == nil {
-		r.esPIDs = make(map[uint16]bool)
+func (r *ptsInterceptor) declareTrack(pid uint16) {
+	if r.trackPIDs == nil {
+		r.trackPIDs = make(map[uint16]bool)
 	}
-	r.esPIDs[pid] = true
+	r.trackPIDs[pid] = true
 }
 
 // declare records the PIDs that are declared by a PAT or by a PMT, like astits does.
-func (r *ptsInterceptor) declare(data *astits.DemuxerData) {
+// It returns the PIDs that have been declared as PMT PIDs while astits holds too much data for them.
+func (r *ptsInterceptor) declare(data *astits.DemuxerData) []uint16 {
+	var oversized []uint16
+
 	if data.PAT != nil {
 		for _, program := range data.PAT.Programs {
 			// program number 0 is the network PID
@@ -263,16 +278,29 @@ func (r *ptsInterceptor) declare(data *astits.DemuxerData) {
 
 			// packets received before the PAT are parsed as a table too.
 			if r.pending[program.ProgramMapID].size > maxPSIUnitBytes {
-				r.pendingErr = psiUnitError(program.ProgramMapID)
+				oversized = append(oversized, program.ProgramMapID)
 			}
 		}
 	}
 
 	if data.PMT != nil {
 		for _, es := range data.PMT.ElementaryStreams {
-			r.declareStream(es.ElementaryPID)
+			if r.esPIDs == nil {
+				r.esPIDs = make(map[uint16]bool)
+			}
+			r.esPIDs[es.ElementaryPID] = true
 		}
 	}
+
+	return oversized
+}
+
+// reset forgets what mirrors the content of astits, when a new astits demuxer is created.
+func (r *ptsInterceptor) reset() {
+	r.pmtPIDs = nil
+	r.esPIDs = nil
+	r.pending = nil
+	r.pendingSize = 0
 }
 
 func psiUnitError(pid uint16) error {
@@ -432,12 +460,16 @@ func (d *robustDemuxer) initialize() {
 	errorWrapper := &errorWrapper{R: d.R}
 	d.ptsInterceptor = &ptsInterceptor{R: errorWrapper}
 
+	d.newDemuxer()
+}
+
+func (d *robustDemuxer) newDemuxer() {
 	d.dem = astits.NewDemuxer(
 		context.Background(),
 		d.ptsInterceptor,
 		astits.DemuxerOptPacketSize(packetSize),
 		astits.DemuxerOptPacketSkipper(func(p *astits.Packet) bool {
-			if d.ptsInterceptor.unused(p.Header.PID) {
+			if d.ptsInterceptor.skip(p) {
 				return true
 			}
 
@@ -543,7 +575,14 @@ func (d *robustDemuxer) nextDataInner() (*robustDemuxerData, error) {
 			continue
 		}
 
-		d.ptsInterceptor.declare(data)
+		if pids := d.ptsInterceptor.declare(data); pids != nil {
+			// a PID that carried something else is now a PMT PID, and astits would parse the data
+			// that it holds as a table. There is no way to discard the data of a single PID:
+			// discard the demuxer, that learns the tables again from their next repetition.
+			d.OnDecodeError(fmt.Errorf("discarding unfinished data, since PIDs %v became PMT PIDs", pids))
+			d.ptsInterceptor.reset()
+			d.newDemuxer()
+		}
 
 		return &robustDemuxerData{
 			lastPTS: func() *int64 {

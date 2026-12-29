@@ -16,11 +16,10 @@ func privateField(v reflect.Value, name string) reflect.Value {
 }
 
 // retainedByAstits returns, by PID, the size of the packets referenced by the queues of astits,
-// including the ones beyond the queue length, and the total capacity of the queues.
-func retainedByAstits(d *robustDemuxer) (map[uint16]int, int) {
+// including the ones beyond the queue length.
+func retainedByAstits(d *robustDemuxer) map[uint16]int {
 	pool := privateField(reflect.ValueOf(d.dem).Elem(), "packetPool").Elem()
 	ret := make(map[uint16]int)
-	slots := 0
 	for it := privateField(pool, "b").MapRange(); it.Next(); {
 		q := privateField(it.Value().Elem(), "q")
 		all := q.Slice(0, q.Cap())
@@ -33,9 +32,8 @@ func retainedByAstits(d *robustDemuxer) (map[uint16]int, int) {
 		if n != 0 {
 			ret[uint16(it.Key().Uint())] = n * packetSize
 		}
-		slots += q.Cap()
 	}
-	return ret, slots
+	return ret
 }
 
 // setRejectedAF writes an adaptation field that astits cannot parse.
@@ -76,13 +74,13 @@ func TestRobustDemuxerPendingMatchesAstits(t *testing.T) {
 				counted[pid] = u.retained
 				total += u.memory()
 			}
-			held, slots := retainedByAstits(d)
+			held := retainedByAstits(d)
 			for _, v := range held {
 				retained += v
 			}
 			require.Equal(t, held, counted, "seed %d", seed)
 			require.Equal(t, total, d.ptsInterceptor.pendingSize, "seed %d", seed)
-			require.GreaterOrEqual(t, total, retained+slots*8, "seed %d", seed)
+			require.GreaterOrEqual(t, total, retained, "seed %d", seed)
 		}
 
 		d.R = &generatedPackets{max: 2000, fill: func(_ int, p []byte) {

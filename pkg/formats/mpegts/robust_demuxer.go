@@ -30,11 +30,11 @@ const (
 	maxPendingBytes    = 32 * 1024 * 1024
 )
 
-// Units of the PIDs that astits parses as tables (PAT and PMT) are limited separately, since the parsed
-// form of a table is much larger than the table itself (a descriptor of 2 bytes becomes a struct of
-// hundreds of bytes). A section is at most 4096 bytes, and a section can start only in the first packet
-// of a unit, therefore a valid unit is shorter than 5 KiB. The limit allows about 16 sections of the
-// maximum size.
+// Units of the PIDs that astits parses as tables are limited separately, since the parsed form of a
+// table is much larger than the table itself (a descriptor of 2 bytes becomes a struct of hundreds of
+// bytes). A section is at most 4096 bytes, and a section can start only in the first packet of a unit,
+// therefore a valid unit is shorter than 5 KiB. The limit allows about 16 sections of the maximum size.
+// The packets of a unit beyond the limit are dropped.
 const maxPSIUnitBytes = 64 * 1024
 
 // astits keeps the packets of a PID in a slice. When packets have been lost, it empties the slice
@@ -52,6 +52,7 @@ type pendingUnit struct {
 	retained int // size of the packets referenced by the backing array, queued or not
 	peak     int // maximum size of the queued packets, that sets the capacity of the array
 	cc       byte
+	dropping bool // packets of the unit are being dropped, since it exceeds the limit of a table
 }
 
 func (u pendingUnit) memory() int {
@@ -232,24 +233,45 @@ func (r *ptsInterceptor) capturePacket(p []byte) {
 	}
 }
 
-// skip tells whether a packet must not be given to astits. It concerns the PIDs that astits parses
-// as DVB tables as long as no PMT declares them as elementary streams. The reader does not read those
-// tables, therefore their packets are dropped, unless the PID is the one of a track: in this case
-// packets can precede the PMT, and they are kept up to the size limit of a table unit.
-func (r *ptsInterceptor) skip(p *astits.Packet) bool {
+// skip tells whether a packet must not be given to astits. It concerns the PIDs that astits parses as
+// tables: the PAT, the PMT PIDs, and the DVB table PIDs that no PMT declares as elementary streams.
+//
+// The reader does not read DVB tables, therefore their packets are dropped, unless the PID is the one
+// of a track: in this case packets can precede the PMT.
+//
+// The packets that would make a table unit exceed its limit are dropped too. An error is returned for
+// the first one of each unit. This does not close the stream, since a PID that was a PMT PID stays one
+// for astits, even if it carries something else afterwards.
+func (r *ptsInterceptor) skip(p *astits.Packet) (bool, error) {
 	pid := p.Header.PID
+	table := pid == pidPAT || r.pmtPIDs[pid]
 
 	// https://github.com/asticode/go-astits/blob/f593538dc04ea116394690b6cf3c916e16f0195f/data.go#L117
 	dvb := (pid >= 0x10 && pid <= 0x14) || (pid >= 0x1e && pid <= 0x1f)
-	if !dvb || r.esPIDs[pid] || r.pmtPIDs[pid] {
-		return false
+	if dvb && !table && !r.esPIDs[pid] {
+		if !r.trackPIDs[pid] {
+			return true, nil
+		}
+		table = true
 	}
 
-	if !r.trackPIDs[pid] {
-		return true
+	if !table || p.Header.PayloadUnitStartIndicator {
+		return false, nil
 	}
 
-	return !p.Header.PayloadUnitStartIndicator && r.pending[pid].size >= maxPSIUnitBytes
+	u := r.pending[pid]
+	if u.size+packetSize <= maxPSIUnitBytes {
+		return false, nil
+	}
+
+	if u.dropping {
+		return true, nil
+	}
+
+	u.dropping = true
+	r.pending[pid] = u
+
+	return true, fmt.Errorf("table data of PID %d exceeds %d bytes, dropping it", pid, maxPSIUnitBytes)
 }
 
 func (r *ptsInterceptor) declareTrack(pid uint16) {
@@ -303,10 +325,6 @@ func (r *ptsInterceptor) reset() {
 	r.pendingSize = 0
 }
 
-func psiUnitError(pid uint16) error {
-	return fmt.Errorf("table data of PID %d exceeds %d bytes", pid, maxPSIUnitBytes)
-}
-
 // hold accounts for a packet that astits is going to store. It is called from the packet skipper of
 // astits, that receives the packets whose header and adaptation field have been parsed, and therefore
 // not the ones that astits discards with an error. It follows the rules that astits uses to add
@@ -336,6 +354,7 @@ func (r *ptsInterceptor) hold(p *astits.Packet) error {
 	if p.Header.PayloadUnitStartIndicator {
 		u.size = 0
 		u.retained = 0
+		u.dropping = false
 	}
 
 	u.size += packetSize
@@ -349,10 +368,6 @@ func (r *ptsInterceptor) hold(p *astits.Packet) error {
 		r.pending = make(map[uint16]pendingUnit)
 	}
 	r.pending[pid] = u
-
-	if (pid == pidPAT || r.pmtPIDs[pid]) && u.size > maxPSIUnitBytes {
-		return psiUnitError(pid)
-	}
 
 	if u.retained > maxPendingPIDBytes {
 		return fmt.Errorf("unfinished data of PID %d exceeds %d bytes", pid, maxPendingPIDBytes)
@@ -469,7 +484,10 @@ func (d *robustDemuxer) newDemuxer() {
 		d.ptsInterceptor,
 		astits.DemuxerOptPacketSize(packetSize),
 		astits.DemuxerOptPacketSkipper(func(p *astits.Packet) bool {
-			if d.ptsInterceptor.skip(p) {
+			if skip, err := d.ptsInterceptor.skip(p); skip {
+				if err != nil {
+					d.OnDecodeError(err)
+				}
 				return true
 			}
 

@@ -16,7 +16,25 @@ import (
 const (
 	packetSize = 188
 	syncByte   = 0x47
+	pidNull    = 0x1FFF
 )
+
+// astits holds the packets of each PID until the unit that they carry is complete, without any limit.
+// The limits are applied to the size of the held packets (188 bytes each, whatever their payload).
+//
+// The largest unit that can be used is a PES packet with an access unit of h264.MaxAccessUnitSize or
+// h265.MaxAccessUnitSize (8 MiB), and the per-PID limit is twice that. The total limit leaves room for
+// the other PIDs of the program, that are interleaved with it.
+const (
+	maxPendingPIDBytes = 16 * 1024 * 1024
+	maxPendingBytes    = 32 * 1024 * 1024
+)
+
+// pendingUnit mirrors the packets that astits holds for a PID.
+type pendingUnit struct {
+	size int
+	cc   byte
+}
 
 // https://github.com/asticode/go-astits/blob/f593538dc04ea116394690b6cf3c916e16f0195f/data.go#L120
 func isPESPayload(i []byte) bool {
@@ -86,6 +104,10 @@ type ptsInterceptor struct {
 	// publisher that only sends sections could grow them without bound: they are capped.
 	sectionBytes    int
 	droppedSections uint64
+
+	// packets held by astits, by PID.
+	pending     map[uint16]pendingUnit
+	pendingSize int
 
 	// continuity of the PIDs that have been registered with watchContinuity.
 	continuity map[uint16]*continuityState
@@ -181,17 +203,77 @@ func (r *ptsInterceptor) capturePacket(p []byte) {
 	}
 }
 
+// hold accounts for a packet that astits is going to store. It follows the rules that astits uses to
+// add packets to a PID and to discard the ones that are already there.
+func (r *ptsInterceptor) hold(p []byte) error {
+	// packets with a transport error or without payload are not stored.
+	if p[1]&0x80 != 0 || p[3]&0x10 == 0 {
+		return nil
+	}
+
+	pid := uint16(p[1]&0x1F)<<8 | uint16(p[2])
+	cc := p[3] & 0x0F
+	discontinuity := p[3]&0x20 != 0 && p[4] > 0 && p[5]&0x80 != 0
+	u := r.pending[pid]
+	prevSize := u.size
+
+	if u.size != 0 {
+		switch {
+		case !discontinuity && cc != (u.cc+1)&0x0F:
+			u.size = 0
+
+		case cc == u.cc: // duplicate
+			return nil
+		}
+	}
+
+	if p[1]&0x40 != 0 { // payload_unit_start_indicator
+		u.size = 0
+	}
+
+	u.size += packetSize
+	u.cc = cc
+	r.pendingSize += u.size - prevSize
+
+	if r.pending == nil {
+		r.pending = make(map[uint16]pendingUnit)
+	}
+	r.pending[pid] = u
+
+	if u.size > maxPendingPIDBytes {
+		return fmt.Errorf("unfinished data of PID %d exceeds %d bytes", pid, maxPendingPIDBytes)
+	}
+
+	if r.pendingSize > maxPendingBytes {
+		return fmt.Errorf("unfinished data of all PIDs exceeds %d bytes", maxPendingBytes)
+	}
+
+	return nil
+}
+
 func (r *ptsInterceptor) Read(p []byte) (int, error) {
 	if len(p) != packetSize {
 		return 0, fmt.Errorf("unsupported")
 	}
 
-	_, err := io.ReadFull(r.R, p)
-	if err != nil {
-		return 0, err
+	for {
+		_, err := io.ReadFull(r.R, p)
+		if err != nil {
+			return 0, err
+		}
+
+		// null packets carry nothing, and astits would store the ones whose continuity counter changes.
+		if p[0] != syncByte || uint16(p[1]&0x1F)<<8|uint16(p[2]) != pidNull {
+			break
+		}
 	}
 
 	if p[0] == syncByte {
+		err := r.hold(p)
+		if err != nil {
+			return 0, &wrappedError{w: err}
+		}
+
 		if r.capturePSI || len(r.sectionAsms) != 0 || len(r.continuity) != 0 {
 			r.capturePacket(p)
 		}

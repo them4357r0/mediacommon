@@ -30,6 +30,13 @@ const (
 	maxPendingBytes    = 32 * 1024 * 1024
 )
 
+// Units of the PIDs that astits parses as tables (PAT and PMT) are limited separately, since the parsed
+// form of a table is much larger than the table itself (a descriptor of 2 bytes becomes a struct of
+// hundreds of bytes). A section is at most 4096 bytes, and a section can start only in the first packet
+// of a unit, therefore a valid unit is shorter than 5 KiB. The limit allows about 16 sections of the
+// maximum size.
+const maxPSIUnitBytes = 64 * 1024
+
 // astits keeps the packets of a PID in a slice. When packets have been lost, it empties the slice
 // without releasing its backing array, therefore the packets stay in memory until they are overwritten
 // or until the next payload unit start, that allocates a new array. The new array has the capacity of
@@ -125,6 +132,11 @@ type ptsInterceptor struct {
 	pendingSize int
 	pendingErr  error
 
+	// PIDs that astits parses as tables because a PAT declares them as PMT PIDs, and elementary PIDs
+	// declared by the PMTs.
+	pmtPIDs map[uint16]bool
+	esPIDs  map[uint16]bool
+
 	// continuity of the PIDs that have been registered with watchContinuity.
 	continuity map[uint16]*continuityState
 }
@@ -219,6 +231,54 @@ func (r *ptsInterceptor) capturePacket(p []byte) {
 	}
 }
 
+// unused tells whether a PID is one that astits parses as a DVB table even though no PMT declares it
+// as an elementary stream. The reader does not read those tables, therefore their packets are not given
+// to astits.
+func (r *ptsInterceptor) unused(pid uint16) bool {
+	// https://github.com/asticode/go-astits/blob/f593538dc04ea116394690b6cf3c916e16f0195f/data.go#L117
+	dvb := (pid >= 0x10 && pid <= 0x14) || (pid >= 0x1e && pid <= 0x1f)
+	return dvb && !r.esPIDs[pid] && !r.pmtPIDs[pid]
+}
+
+func (r *ptsInterceptor) declareStream(pid uint16) {
+	if r.esPIDs == nil {
+		r.esPIDs = make(map[uint16]bool)
+	}
+	r.esPIDs[pid] = true
+}
+
+// declare records the PIDs that are declared by a PAT or by a PMT, like astits does.
+func (r *ptsInterceptor) declare(data *astits.DemuxerData) {
+	if data.PAT != nil {
+		for _, program := range data.PAT.Programs {
+			// program number 0 is the network PID
+			if program.ProgramNumber == 0 {
+				continue
+			}
+
+			if r.pmtPIDs == nil {
+				r.pmtPIDs = make(map[uint16]bool)
+			}
+			r.pmtPIDs[program.ProgramMapID] = true
+
+			// packets received before the PAT are parsed as a table too.
+			if r.pending[program.ProgramMapID].size > maxPSIUnitBytes {
+				r.pendingErr = psiUnitError(program.ProgramMapID)
+			}
+		}
+	}
+
+	if data.PMT != nil {
+		for _, es := range data.PMT.ElementaryStreams {
+			r.declareStream(es.ElementaryPID)
+		}
+	}
+}
+
+func psiUnitError(pid uint16) error {
+	return fmt.Errorf("table data of PID %d exceeds %d bytes", pid, maxPSIUnitBytes)
+}
+
 // hold accounts for a packet that astits is going to store. It is called from the packet skipper of
 // astits, that receives the packets whose header and adaptation field have been parsed, and therefore
 // not the ones that astits discards with an error. It follows the rules that astits uses to add
@@ -261,6 +321,10 @@ func (r *ptsInterceptor) hold(p *astits.Packet) error {
 		r.pending = make(map[uint16]pendingUnit)
 	}
 	r.pending[pid] = u
+
+	if (pid == pidPAT || r.pmtPIDs[pid]) && u.size > maxPSIUnitBytes {
+		return psiUnitError(pid)
+	}
 
 	if u.retained > maxPendingPIDBytes {
 		return fmt.Errorf("unfinished data of PID %d exceeds %d bytes", pid, maxPendingPIDBytes)
@@ -373,9 +437,14 @@ func (d *robustDemuxer) initialize() {
 		d.ptsInterceptor,
 		astits.DemuxerOptPacketSize(packetSize),
 		astits.DemuxerOptPacketSkipper(func(p *astits.Packet) bool {
+			if d.ptsInterceptor.unused(p.Header.PID) {
+				return true
+			}
+
 			if err := d.ptsInterceptor.hold(p); err != nil {
 				d.ptsInterceptor.pendingErr = err
 			}
+
 			return false
 		}),
 	)
@@ -473,6 +542,8 @@ func (d *robustDemuxer) nextDataInner() (*robustDemuxerData, error) {
 			d.OnDecodeError(err)
 			continue
 		}
+
+		d.ptsInterceptor.declare(data)
 
 		return &robustDemuxerData{
 			lastPTS: func() *int64 {

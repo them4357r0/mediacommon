@@ -284,6 +284,9 @@ func (r *Reader) Initialize() error {
 
 	var sectionPIDs []uint16
 	for _, track := range tracks {
+		// packets of a track can precede the PMT
+		r.dem.ptsInterceptor.declareStream(track.PID)
+
 		if opaque, ok := track.Codec.(*codecs.Opaque); ok && opaque.Sections {
 			sectionPIDs = append(sectionPIDs, track.PID)
 		}
